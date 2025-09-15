@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Candlestick Futures MARBEN Live + Trend Line</title>
+<style>
+:root{--bg:#000;--card:#0a0a0a;--muted:#94a3b8;--txt:#f5f5f5;--accent:#4a5568;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;}
+*{box-sizing:border-box;}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,"Helvetica Neue",Arial,"Noto Sans";}
+.wrap{max-width:960px;margin:32px auto;padding:24px;text-align:center}
+h1{font-size:clamp(20px,4vw,32px);margin:0 0 8px;letter-spacing:.2px;color:var(--txt)}
+p.lead{margin:0 0 24px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px;text-align:left}
+.card{grid-column:span 12;background:var(--card);border:1px solid var(--accent);border-radius:16px;padding:18px;}
+@media (min-width:800px){.card.half{grid-column:span 6}}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+select{width:100%;background:var(--bg);border:1px solid var(--accent);border-radius:12px;padding:12px;color:var(--txt);outline:none}
+button{cursor:pointer;background:var(--bg);border:1px solid var(--accent);color:var(--muted);padding:10px 14px;border-radius:12px}
+#aiBox{margin-top:20px;padding:18px;border:1px solid var(--accent);border-radius:16px}
+#aiBox h2{margin:4px 0}
+#aiBox p{margin:4px 0;font-size:14px;white-space:pre-wrap}
+.small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>AI Candlestick Futures + Trend Line</h1>
+<p class="lead">Analisis Candlestick real-time Binance</p>
+<div class="grid">
+  <div class="card half">
+    <label for="symbol">Pilih Pair</label>
+    <select id="symbol"></select>
+    <label for="interval">Interval</label>
+    <select id="interval">
+      <option value="1m">1 Menit</option>
+      <option value="3m">3 Menit</option>
+      <option value="5m">5 Menit</option>
+      <option value="15m">15 Menit</option>
+      <option value="30m">30 Menit</option>
+      <option value="1h">1 Jam</option>
+      <option value="3h">3 Jam</option>
+      <option value="6h">6 Jam</option>
+      <option value="12h">12 Jam</option>
+      <option value="1d">1 Hari</option>
+    </select>
+    <button id="update">Update Sekarang</button>
+    <button id="clearSignal" style="margin-left:8px">Reset Sinyal</button>
+    <p class="small">Sinyal Long/Short dibuat hanya jika pola + volume OK <strong>dan</strong> Trend MTF ≥ threshold dan tren line valid.</p>
+  </div>
+  <div class="card half" id="aiBox">
+    <h2 id="pairName">Pair</h2>
+    <p id="price">Harga: -</p>
+    <p id="trend">Trend: -</p>
+    <p id="trendOverall">Trend Multi-Timeframe: -</p>
+    <p id="behavior">Perilaku Pasar: -</p>
+    <p id="explanation">Penjelasan: -</p>
+    <p id="signal">Sinyal: -</p>
+  </div>
+</div>
+</div>
+<script>
+function $(id){return document.getElementById(id);}
+function formatPrice(p){return p.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:8});}
+
+const MTF_THRESHOLD=80; 
+const validPairs=["ETHUSDT","TRXUSDT","XLMUSDT","WLDUSDT","XRPUSDT","1000SHIBUSDT","1000PEPEUSDT"];
+const symbolSelect=$("symbol");
+validPairs.forEach(p=>{let o=document.createElement("option");o.value=p;o.textContent=p;symbolSelect.appendChild(o);});
+
+let candles=[], wsKline, wsPrice, frozenTrade=null;
+const MAX_CANDLES=200;
+let mtfBullishPct=0, mtfBearishPct=0;
+
+function resetUI(){ $("price").textContent="Harga: -"; $("trend").textContent="Trend: -"; $("trendOverall").textContent="Trend Multi-Timeframe: -"; $("behavior").textContent="Perilaku Pasar: -"; $("explanation").textContent="Penjelasan: -"; $("signal").textContent="Sinyal: -"; }
+function safeCloseWS(ws){if(ws){ws.onclose=null;ws.onerror=null;ws.close();}}
+
+function detectCandlePattern(o,h,l,c,volume,prevCandle=null){
+  let pattern=null,explanation="",color="var(--warn)";
+  if(c>o){pattern="Bullish";explanation="Harga cenderung naik";color="var(--ok)";}
+  if(o>c){pattern="Bearish";explanation="Harga cenderung turun";color="var(--bad)";}
+  if(prevCandle){
+    if(c>o && o<prevCandle.c && c>prevCandle.c){pattern="Bullish Engulfing";explanation="Tren naik kuat";color="var(--ok)";}
+    if(o>c && o<prevCandle.c && c<prevCandle.c){pattern="Bearish Engulfing";explanation="Tren turun kuat";color="var(--bad)";}
+    if(prevCandle.o>prevCandle.c && Math.abs(c-prevCandle.c)<(h-l)*0.3 && c>o){pattern="Morning Star";explanation="Potensi pembalikan naik";color="var(--ok)";}
+    if(prevCandle.c>prevCandle.o && Math.abs(c-prevCandle.c)<(h-l)*0.3 && o>c){pattern="Evening Star";explanation="Potensi pembalikan turun";color="var(--bad)";}
+  }
+  let volConfirm=false;
+  if(prevCandle) volConfirm=volume>prevCandle.volume*1.2;
+  return {pattern,explanation,color,volConfirm};
+}
+
+function calculateTrendLine(candles,type="up",period=20){
+  if(candles.length<period) return null;
+  const slice=candles.slice(-period);
+  const points=slice.map((c,i)=>({x:i,y:type==="up"?c.l:c.h}));
+  const n=points.length;
+  let sumX=0,sumY=0,sumXY=0,sumXX=0;
+  points.forEach(p=>{sumX+=p.x;sumY+=p.y;sumXY+=p.x*p.y;sumXX+=p.x*p.x;});
+  const a=(n*sumXY-sumX*sumY)/(n*sumXX-sumX*sumX);
+  const b=(sumY-a*sumX)/n;
+  return {slope:a, intercept:b};
+}
+
+const multiIntervals=["1m","3m","5m","15m","30m","1h","3h","6h","12h","1d"];
+let mtfCandles={};multiIntervals.forEach(interval=>mtfCandles[interval]=[]);
+
+function updateMTFTrend(){
+  let bullish=0,bearish=0;
+  multiIntervals.forEach(interval=>{
+    const arr=mtfCandles[interval];
+    if(arr.length===0) return;
+    const c=arr[arr.length-1];
+    if(c.c>c.o) bullish++;
+    else if(c.o>c.c) bearish++;
+  });
+  const total=multiIntervals.length;
+  mtfBullishPct=Math.round((bullish/total)*100);
+  mtfBearishPct=Math.round((bearish/total)*100);
+  $("trendOverall").innerHTML=`Trend Multi-Timeframe: <span style="color:var(--ok)">${mtfBullishPct}% Bullish</span>, <span style="color:var(--bad)">${mtfBearishPct}% Bearish</span> (threshold ${MTF_THRESHOLD}%)`;
+}
+
+function updateAI(latestPrice=null){
+  if(candles.length===0) return;
+  const latest=candles[candles.length-1];
+  if(latestPrice) latest.c=latestPrice;
+  const prev=candles.length>1?candles[candles.length-2]:null;
+  const {pattern,explanation,color,volConfirm}=detectCandlePattern(latest.o,latest.h,latest.l,latest.c,latest.volume,prev);
+  const trend=latest.c>latest.o?"Bullish":latest.o>latest.c?"Bearish":"Sideways";
+  const behavior=trend==="Bullish"?"Pembeli dominan":trend==="Bearish"?"Penjual dominan":"Seimbang";
+  let mtfReady=true;
+  multiIntervals.forEach(interval=>{if(!mtfCandles[interval]||mtfCandles[interval].length===0) mtfReady=false;});
+  const upTrendLine=calculateTrendLine(candles,"up",20);
+  const downTrendLine=calculateTrendLine(candles,"down",20);
+  const lastIndex=candles.length-1;
+  const upTrendPrice=upTrendLine?upTrendLine.slope*lastIndex+upTrendLine.intercept:null;
+  const downTrendPrice=downTrendLine?downTrendLine.slope*lastIndex+downTrendLine.intercept:null;
+
+  if(!frozenTrade && volConfirm && mtfReady){
+    if(["Bullish Engulfing","Hammer","Morning Star"].includes(pattern) && mtfBullishPct>=MTF_THRESHOLD && latest.c>=upTrendPrice){
+      frozenTrade={signal:"📈 LONG", reason:`pattern:${pattern} vol ok MTF:${mtfBullishPct}% trend line support ok`};
+    } else if(["Bearish Engulfing","Shooting Star","Evening Star"].includes(pattern) && mtfBearishPct>=MTF_THRESHOLD && latest.c<=downTrendPrice){
+      frozenTrade={signal:"📉 SHORT", reason:`pattern:${pattern} vol ok MTF:${mtfBearishPct}% trend line resistance ok`};
+    }
+  }
+
+  $("pairName").textContent=$("symbol").value;
+  $("price").textContent="Harga: $"+formatPrice(latest.c);
+  $("trend").textContent="Trend: "+trend;
+  $("trend").style.color=trend==="Bullish"?"var(--ok)":trend==="Bearish"?"var(--bad)":"var(--warn)";
+  $("behavior").textContent="Perilaku Pasar: "+behavior;
+  $("explanation").textContent=pattern+" → "+explanation+(volConfirm?" ✅ Vol OK":" ⚠️ Vol rendah");
+  $("explanation").style.color=color;
+  $("signal").textContent="Sinyal: "+(frozenTrade?frozenTrade.signal+` (reason: ${frozenTrade.reason})`:"-");
+}
+
+function initKlineWS(symbol){safeCloseWS(wsKline);wsKline=new WebSocket(`wss://fstream.binance.com/ws/${symbol}@kline_${$("interval").value}`);wsKline.onmessage=(msg)=>{const data=JSON.parse(msg.data);const k=data.k;const candle={o:parseFloat(k.o),h:parseFloat(k.h),l:parseFloat(k.l),c:parseFloat(k.c),volume:parseFloat(k.v),candleCloseTime:k.t};if(candles.length===0||candles[candles.length-1].candleCloseTime!==k.t){candles.push(candle);if(candles.length>MAX_CANDLES)candles.shift();}else{candles[candles.length-1]=candle;}updateAI();};wsKline.onclose=()=>setTimeout(()=>initKlineWS(symbol),2000);wsKline.onerror=()=>{wsKline.close();};}
+
+function initPriceWS(symbol){safeCloseWS(wsPrice);wsPrice=new WebSocket(`wss://stream.binance.com:9443/ws/${symbol}@aggTrade`);wsPrice.onmessage=(msg)=>{const data=JSON.parse(msg.data);const latestPrice=parseFloat(data.p);updateAI(latestPrice);};wsPrice.onclose=()=>setTimeout(()=>initPriceWS(symbol),2000);wsPrice.onerror=()=>{wsPrice.close();};}
+
+function initMTFKlineWS(symbol){multiIntervals.forEach(interval=>{const ws=new WebSocket(`wss://fstream.binance.com/ws/${symbol}@kline_${interval}`);ws.onmessage=(msg)=>{const data=JSON.parse(msg.data);const k=data.k;const candle={o:parseFloat(k.o),h:parseFloat(k.h),l:parseFloat(k.l),c:parseFloat(k.c),volume:parseFloat(k.v),t:k.t};const arr=mtfCandles[interval];if(arr.length===0||arr[arr.length-1].t!==k.t){arr.push(candle);if(arr.length>MAX_CANDLES) arr.shift();}else arr[arr.length-1]=candle;updateMTFTrend();};ws.onclose=()=>setTimeout(()=>initMTFKlineWS(symbol),2000);ws.onerror=()=>{ws.close();};});}
+
+function init(){candles=[]; frozenTrade=null; resetUI(); const sym=$("symbol").value.toLowerCase(); initKlineWS(sym); initPriceWS(sym); initMTFKlineWS(sym);}
+$("update").addEventListener("click",init);$("symbol").addEventListener("change",init);$("interval").addEventListener("change",init);$("clearSignal").addEventListener("click",()=>{frozenTrade=null;updateAI();});
+init();
+</script>
+</body>
+</html>
